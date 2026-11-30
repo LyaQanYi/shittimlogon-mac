@@ -218,7 +218,6 @@ static const std::map<std::string, int scenes::Settings::*> &Ints() {
 - (BOOL)boolFor:(NSString *)key {
     // The Mac's own switches, parsed alongside config_mac.h.
     if ([key isEqualToString:@"experimental_lock_wallpaper"]) return _mac.lockWallpaper;
-    if ([key isEqualToString:@"login_opening"]) return _mac.loginOpening;
     const auto it = Bools().find(U(key));
     if (it == Bools().end()) { NSLog(@"settings: %@ is not a switch", key); return NO; }
     return _set.*(it->second);

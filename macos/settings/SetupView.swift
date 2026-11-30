@@ -40,7 +40,9 @@ struct SetupView: View {
     @State private var music = false
     @State private var result: (ok: Bool, text: String)? = nil
     @State private var recheck = 0
-    // 开始安装 can take twenty seconds (Overlay.enable's retries): said, not frozen.
+    // 开始安装 can take a while (Overlay.enableAsync's waits; 6 s for a new build measured
+    // 2026-11-30, over a minute at worst): said, not frozen. Also held while the start-up
+    // re-registration for a new build (RootView) is still running.
     @State private var installing = false
     @State private var installStatus: String? = nil
 
@@ -207,7 +209,7 @@ struct SetupView: View {
     private var primaryEnabled: Bool {
         switch page {
         case .license: return accepted
-        case .check: return !installing && checks.allSatisfy { $0.ok }
+        case .check: return !installing && !store.overlayBusy && checks.allSatisfy { $0.ok }
         default: return true
         }
     }

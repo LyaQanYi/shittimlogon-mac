@@ -277,9 +277,6 @@ struct DisplayPage: View {
             Section(T("过渡动画")) {
                 SegmentRow(title: T("解锁过渡"), detail: unlockDetail,
                            options: [T("关"), T("角色化光"), T("什亭之匣")], selected: unlockMode)
-                SwitchRow(title: T("开机或登录后播放开场动画"),
-                          detail: T("由于 FileVault 限制，在开机或注销后首次进入桌面时以穿透覆盖层播放，不拦截操作"),
-                          on: store.bool("login_opening"))
             }
             Section {
                 ChoiceRow(title: T("帧率上限"), detail: T("不限制时最高每秒 120 帧"),
@@ -292,7 +289,7 @@ struct DisplayPage: View {
             }
             Section(T("实验性")) {
                 SwitchRow(title: T("锁定时使用场景作为锁屏背景"),
-                          detail: T("锁定期间将桌面壁纸临时替换为场景的房间图像，解锁瞬间提前恢复；动态壁纸不替换"),
+                          detail: T("锁定期间将桌面壁纸临时替换为场景的房间图像，解锁后恢复；恢复会延迟约一帧，动态壁纸不替换"),
                           on: store.bool("experimental_lock_wallpaper"))
             }
         }

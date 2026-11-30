@@ -65,10 +65,28 @@ enum Overlay {
     static let registeredBuildKey = "registeredBuild"
     static var build: String { Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "" }
 
-    /// onoff.h --enable, non-blocking: inspect/kickstart launchd and retry with shorter backoffs.
+    /// onoff.h --enable, non-blocking (enableAsync): the sentence for the note; `ok` false
+    /// when it did not happen.
+    ///
+    /// Measured 2026-11-20 (a first install: the overlay never appeared).
     /// launchd starts a login item against the code requirement taken when it was
     /// registered (`has LWCR`), and an ad hoc signature is the code's own hash, so a new
-    /// build can hit `needs LWCR update` until renewed by unregister/register/kickstart.
+    /// build does not meet the old one: `spawn failed`, EX_CONFIG or OS_REASON_CODESIGNING,
+    /// `needs LWCR update` in `launchctl print`. What renews it:
+    ///   - registering over a live registration: no;
+    ///   - register() straight after unregister() returns: no -- the removal is not done;
+    ///   - unregister, wait for it to finish, register: yes, except that the first such
+    ///     registration of a new build after an earlier one also failed (builds 7 and 8),
+    ///     and the next one started it.
+    /// Another registration 5 s after such a failure failed too; one 30 s later started it,
+    /// so launchd renews the requirement on its own some seconds after the failed spawn.
+    ///
+    /// Measured 2026-11-30 (one run each, another build's signature over a live
+    /// registration, `--login-item enable`): the first registration failed the same way
+    /// (`needs LWCR update`, EX_CONFIG) and launchd started the overlay by itself ~1.4 s
+    /// later, inside the 2 s wait below -- 6.1 s in all; with 10 s between registrations
+    /// instead, the same case took 16 s. So the waits are short and watch for the overlay,
+    /// and a registration is made again only when a wait ends without it.
     static private(set) var inFlight = false
 
     struct LaunchdInfo {
@@ -281,6 +299,7 @@ enum Overlay {
                 }
             }
 
+            // Short waits that watch for the overlay launchd starts by itself; see inFlight.
             let backoffs: [Double] = [0.0, 2.0, 4.0, 8.0, 12.0]
             func runAttempt(_ index: Int) {
                 if index >= backoffs.count {
@@ -344,11 +363,20 @@ enum Overlay {
         }
     }
 
+    /// The synchronous forms are for the command line (`--login-item`) only. The work ends on
+    /// the main queue, which a nested run loop does not drain inside a main-queue block, so
+    /// they must never be called from one (the app's own buttons use the async forms); the
+    /// timeout keeps such a mistake from hanging.
+    static func waitSync<R>(timeout: Double, fallback: R, _ start: (@escaping (R) -> Void) -> Void) -> R {
+        var result: R? = nil
+        start { result = $0 }
+        let until = Date().addingTimeInterval(timeout)
+        while result == nil && Date() < until { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
+        return result ?? fallback
+    }
+
     static func enable() -> (ok: Bool, text: String) {
-        var result: (ok: Bool, text: String)? = nil
-        enableAsync(onStatus: nil) { result = $0 }
-        while result == nil { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
-        return result!
+        waitSync(timeout: 120, fallback: (false, "timed out")) { done in enableAsync(onStatus: nil, completion: done) }
     }
 
     /// At every start of the app: a login item that is on but was registered from another
@@ -373,9 +401,7 @@ enum Overlay {
     }
 
     static func refreshAfterUpdate() {
-        var done = false
-        refreshAfterUpdateAsync(onStatus: nil) { _ in done = true }
-        while !done { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
+        waitSync(timeout: 120, fallback: ()) { done in refreshAfterUpdateAsync(onStatus: nil) { _ in done(()) } }
     }
 
     /// onoff.h --disable: the login item goes, and the overlay running now is stopped
@@ -412,32 +438,27 @@ enum Overlay {
     }
 
     static func disable() -> (ok: Bool, text: String) {
-        var result: (ok: Bool, text: String)? = nil
-        disableAsync { result = $0 }
-        while result == nil { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
-        return result!
-    }
-
-    /// Asks every running overlay to quit -- its applicationWillTerminate puts the desktop
-    /// picture back -- and forces the ones still there after three seconds.
-    static func stopRunning() {
-        var done = false
-        stopRunningAsync { done = true }
-        while !done { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
+        waitSync(timeout: 30, fallback: (false, "timed out")) { done in disableAsync(completion: done) }
     }
 
     /// uninstall.cpp without --purge: the login item, the logs, the state files and the
     /// imported copies go; settings.txt stays (somebody reinstalling keeps their choices,
     /// and `bgm_track=` / `voice_pack=custom` in it ask for the file again in one click).
-    /// Then the app itself goes to the Trash. Returns the sentences to show.
+    /// Then the app itself goes to the Trash. Hands over the sentences to show.
+    static func uninstallAsync(_ store: Store, completion: @escaping ((ok: Bool, text: String)) -> Void) {
+        disableAsync { _ in completion(removeEverything(store)) }
+    }
+
     static func uninstall(_ store: Store) -> (ok: Bool, text: String) {
-        _ = disable()
+        waitSync(timeout: 30, fallback: (false, "timed out")) { done in uninstallAsync(store, completion: done) }
+    }
+
+    private static func removeEverything(_ store: Store) -> (ok: Bool, text: String) {
         store.s.restoreWallpaperIfLeft()
         let fm = FileManager.default
         try? fm.removeItem(atPath: NSHomeDirectory() + "/Library/Logs/ShittimLogon")
         let dir = (store.s.filePath as NSString).deletingLastPathComponent
         let state = ["next-scene", "shown-scene", "shown-track", "lockscreen.lock", "wallpaper-backup.txt", "disabled",
-                     "opening-session",
                      "clock-font-custom.ttf", "subtitle-font-custom.ttf",
                      "voice-custom", "voice-custom.partial", "voice-custom.old"]
         for name in state { try? fm.removeItem(atPath: (dir as NSString).appendingPathComponent(name)) }

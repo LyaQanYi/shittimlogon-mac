@@ -118,12 +118,15 @@ struct SystemPage: View {
         ask.addButton(withTitle: T("取消"))
         ask.alertStyle = .warning
         guard ask.runModal() == .alertFirstButtonReturn else { return }
-        let r = Overlay.uninstall(store)
-        let done = NSAlert()
-        done.messageText = r.ok ? T("卸载完成。") : T("卸载未完成")
-        done.informativeText = r.text
-        done.runModal()
-        NSApp.terminate(nil)
+        store.overlayBusy = true
+        Overlay.uninstallAsync(store) { r in
+            store.overlayBusy = false
+            let done = NSAlert()
+            done.messageText = r.ok ? T("卸载完成。") : T("卸载未完成")
+            done.informativeText = r.text
+            done.runModal()
+            NSApp.terminate(nil)
+        }
     }
 }
 

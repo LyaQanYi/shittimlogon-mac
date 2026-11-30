@@ -1,11 +1,8 @@
 // shittim-logon / macos / src / transition_mac.h
 //
-// Metal post-lock & first-login click-through transition runner (`Runner`), plus the
-// `opening-session` gate (`kern.bootsessionuuid` + `<utmpx.h>` console login time)
-// so FileVault-protected Macs still see an opening splash once per fresh boot or logout.
+// Metal click-through unlock transition runner (`Runner`).
 //
 // Modes:
-//   Opening       click-through splash overlay played once per fresh login session
 //   UnlockSplash  Shittim Chest splash + seamless equilateral-triangle dissolve on unlock
 //   UnlockFlash   bloomed silhouette glow + triangle particle burst / soft room fade
 
@@ -22,71 +19,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <ctime>
 #include <string>
-#include <sys/sysctl.h>
-#include <utmpx.h>
 #include <vector>
 
 namespace mactrans {
 
-inline std::string BootSessionUUID() {
-    char buf[128] = {};
-    size_t len = sizeof(buf);
-    if (sysctlbyname("kern.bootsessionuuid", buf, &len, nullptr, 0) != 0 || len == 0) return {};
-    buf[sizeof(buf) - 1] = '\0';
-    return std::string(buf);
-}
-
-inline int64_t ConsoleLoginTime() {
-    int64_t latest = 0;
-    setutxent();
-    while (struct utmpx *u = getutxent()) {
-        if (u->ut_type == USER_PROCESS && std::strcmp(u->ut_line, "console") == 0) {
-            const int64_t sec = (int64_t)u->ut_tv.tv_sec;
-            if (sec > latest) latest = sec;
-        }
-    }
-    endutxent();
-    return latest;
-}
-
-inline bool ShouldPlayLoginOpeningWith(NSString *stateDir, const std::string &bootUuid,
-                                       int64_t loginSec, int64_t nowSec,
-                                       void (*log)(const wchar_t *, ...)) {
-    if (!stateDir || bootUuid.empty() || loginSec <= 0) return false;
-    const std::string key = bootUuid + ":" + std::to_string(loginSec);
-    NSString *marker = [stateDir stringByAppendingPathComponent:@"opening-session"];
-    NSString *prevNs = [NSString stringWithContentsOfFile:marker encoding:NSUTF8StringEncoding error:nil];
-    prevNs = [prevNs stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    const std::string prev = prevNs ? std::string(prevNs.UTF8String) : std::string();
-    if (prev == key) {
-        if (log) log(L"opening: session already marked -- skipping");
-        return false;
-    }
-
-    [NSFileManager.defaultManager createDirectoryAtPath:stateDir withIntermediateDirectories:YES attributes:nil error:nil];
-    [[NSString stringWithUTF8String:(key + "\n").c_str()] writeToFile:marker
-                                                            atomically:YES
-                                                              encoding:NSUTF8StringEncoding
-                                                                 error:nil];
-
-    const int64_t age = nowSec - loginSec;
-    if (age >= -5 && age <= 120) {
-        if (log) log(L"opening: fresh boot/login session (age %lld s) -- playing opening splash", (long long)age);
-        return true;
-    }
-    if (log) log(L"opening: mid-session start (login age %lld s > 120 s) -- recorded session, skipping", (long long)age);
-    return false;
-}
-
-inline bool ShouldPlayLoginOpening(NSString *stateDir, void (*log)(const wchar_t *, ...)) {
-    return ShouldPlayLoginOpeningWith(stateDir, BootSessionUUID(), ConsoleLoginTime(), (int64_t)std::time(nullptr), log);
-}
-
 enum class Mode {
     None,
-    Opening,
     UnlockSplash,
     UnlockFlash,
 };
@@ -466,6 +405,8 @@ struct Runner {
 
     bool ready = false;
     int W = 0, H = 0;
+    ID3D11Device *device = nullptr;
+    void (*logFn)(const wchar_t *, ...) = nullptr;
 
     Mode mode = Mode::None;
     bool isDay = false;
@@ -557,17 +498,6 @@ struct Runner {
         sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
         clampSmp = [dev->dev newSamplerStateWithDescriptor:sd];
 
-        if (!baseRT.Create(dev, W, H, MTLPixelFormatBGRA8Unorm, false) ||
-            !fxRT.Create(dev, W, H, MTLPixelFormatRGBA16Float, false) ||
-            !outRT.Create(dev, W, H, MTLPixelFormatBGRA8Unorm, true) ||
-            !mip0.Create(dev, std::max(8, W / 4), std::max(8, H / 4), MTLPixelFormatRGBA16Float, false) ||
-            !mipTmp0.Create(dev, std::max(8, W / 4), std::max(8, H / 4), MTLPixelFormatRGBA16Float, false) ||
-            !mip1.Create(dev, std::max(4, W / 8), std::max(4, H / 8), MTLPixelFormatRGBA16Float, false) ||
-            !mipTmp1.Create(dev, std::max(4, W / 8), std::max(4, H / 8), MTLPixelFormatRGBA16Float, false)) {
-            if (log) log(L"trans: render targets failed at %dx%d", W, H);
-            return false;
-        }
-
         splashDay.LoadPng(dev, assetDir + "/enter_splash_day.png", false, true);
         splashNight.LoadPng(dev, assetDir + "/enter_splash.png", false, true);
         icon.LoadPng(dev, assetDir + "/Tran_Shitim_Icon.png", false, true);
@@ -575,8 +505,32 @@ struct Runner {
 
         if (log) log(L"trans: Metal ready (%dx%d), assets splashDay=%d splashNight=%d icon=%d",
                      W, H, splashDay.tex != nil, splashNight.tex != nil, icon.tex != nil);
+        device = dev;
+        logFn = log;
         ready = clampSmp != nil;
         return ready;
+    }
+
+    // Full-screen targets exist only while a transition plays: at 5K they are a quarter of
+    // a gigabyte, and the overlay is resident all day.
+    bool EnsureTargets(bool full) {
+        if (!device) return false;
+        const bool ok = (outRT.tex || outRT.Create(device, W, H, MTLPixelFormatBGRA8Unorm, true)) &&
+            (!full || ((baseRT.tex || baseRT.Create(device, W, H, MTLPixelFormatBGRA8Unorm, false)) &&
+                       (fxRT.tex || fxRT.Create(device, W, H, MTLPixelFormatRGBA16Float, false)) &&
+                       (mip0.tex || mip0.Create(device, std::max(8, W / 4), std::max(8, H / 4), MTLPixelFormatRGBA16Float, false)) &&
+                       (mipTmp0.tex || mipTmp0.Create(device, std::max(8, W / 4), std::max(8, H / 4), MTLPixelFormatRGBA16Float, false)) &&
+                       (mip1.tex || mip1.Create(device, std::max(4, W / 8), std::max(4, H / 8), MTLPixelFormatRGBA16Float, false)) &&
+                       (mipTmp1.tex || mipTmp1.Create(device, std::max(4, W / 8), std::max(4, H / 8), MTLPixelFormatRGBA16Float, false))));
+        if (!ok && logFn) logFn(L"trans: render targets failed at %dx%d", W, H);
+        return ok;
+    }
+
+    void Release() {
+        Reset();
+        baseRT = RT{}; fxRT = RT{}; outRT = RT{};
+        mip0 = RT{}; mipTmp0 = RT{}; mip1 = RT{}; mipTmp1 = RT{};
+        snapCopy = Tex{}; silCopy = Tex{};
     }
 
     void Reset() {
@@ -592,20 +546,8 @@ struct Runner {
     bool Active() const { return mode != Mode::None; }
     bool Finished() const { return mode != Mode::None && t >= dur; }
 
-    bool BeginOpening(bool day) {
-        if (!ready) return false;
-        Reset();
-        mode = Mode::Opening;
-        isDay = day;
-        t = 0.0f;
-        fadeIn = 0.20f;
-        holdEnd = 1.05f;
-        dur = 1.80f;
-        return true;
-    }
-
     bool BeginUnlockSplash(ID3D11Device *dev, bool day, id<MTLTexture> snapSrc) {
-        if (!ready || !dev) return false;
+        if (!ready || !dev || !EnsureTargets(false)) return false;
         Reset();
         mode = Mode::UnlockSplash;
         isDay = day;
@@ -641,7 +583,7 @@ struct Runner {
 
     bool BeginUnlockFlash(ID3D11Device *dev, SpineLayer *layer, const std::string &character,
                           bool day, bool isForeground, id<MTLTexture> snapSrc) {
-        if (!ready || !dev) return false;
+        if (!ready || !dev || !EnsureTargets(true)) return false;
         Reset();
         mode = Mode::UnlockFlash;
         isDay = day;
@@ -742,7 +684,7 @@ struct Runner {
         cb.params[3] = holdEnd;
 
         int tintCount = 0;
-        if (mode == Mode::Opening || mode == Mode::UnlockSplash) {
+        if (mode == Mode::UnlockSplash) {
             const std::string tintSkel = scenes::Resolve(isDay ? "day_1" : "night_1").character;
             const fx::Key *tintKeys = fx::TintFor(tintSkel, tintCount);
             const float u = dur > 0 ? std::min(1.0f, t / dur) : 1.0f;
@@ -755,7 +697,7 @@ struct Runner {
             cb.misc[1] = sp.h > 0 ? float(sp.w) / float(sp.h) : cb.misc[0];
             cb.misc[2] = icon.h > 0 ? float(icon.w) / float(icon.h) : 1.0f;
             const float prog = dur > 0 ? std::min(1.0f, t / dur) : 1.0f;
-            cb.misc[3] = (mode == Mode::Opening) ? (1.0f + 0.035f * prog) : (1.0f + 0.025f * prog);
+            cb.misc[3] = 1.0f + 0.025f * prog;
 
             cb.flags[0] = isDay ? 1.0f : 0.0f;
             cb.flags[1] = sp.tex ? 1.0f : 0.0f;
@@ -764,7 +706,7 @@ struct Runner {
             cb.extra[0] = haveSnap ? 1.0f : 0.0f;
             cb.extra[1] = 1.0f;
             cb.extra[2] = 0.0f;
-            cb.extra[3] = (mode == Mode::Opening) ? 0.55f : 0.45f;
+            cb.extra[3] = 0.45f;
 
             RunFullPass(dev, outRT.tex, pipeSplash, true, cb, sp.tex, icon.tex,
                         haveSnap ? snapCopy.tex : nil, nil);

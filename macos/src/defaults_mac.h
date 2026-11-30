@@ -49,7 +49,7 @@ inline const std::vector<std::pair<std::string, std::string>> &Blocks() {
           "\n"
           "# 【实验性】锁定时使用场景作为锁屏背景\n"
           "# 开启后，屏幕锁定期间桌面壁纸临时替换为当前场景的房间图像，密码界面的背景与场景保持一致；\n"
-          "# 解锁瞬间提前恢复原壁纸。已知限制：当前壁纸为 HEIC 格式\n"
+          "# 解锁后恢复原壁纸。已知限制：解锁后原壁纸会延迟约一帧恢复；当前壁纸为 HEIC 格式\n"
           "# （可随外观或时间变化的动态壁纸）时不进行替换，以免恢复后丢失其外观设置。\n"
           "# 可选值：true / false。默认：false\n"
           "experimental_lock_wallpaper=false\n" },
@@ -61,13 +61,6 @@ inline const std::vector<std::pair<std::string, std::string>> &Blocks() {
           "#   flash   解锁瞬间角色化作光效与三角粒子消散；直接解锁时房间柔焦淡出。\n"
           "#   off     关闭解锁过渡，解锁后立即隐藏覆盖层。\n"
           "unlock_animation=splash\n" },
-        { "login_opening",
-          "\n"
-          "# 开机或注销后首次进入桌面时播放开场动画。\n"
-          "# 由于 FileVault 限制，在开机或注销后首次进入桌面时以穿透覆盖层播放，\n"
-          "# 不拦截鼠标与键盘操作。仅在每次开机或登录后播放一次，解锁时不播放。\n"
-          "# 可选值：true / false。默认：true\n"
-          "login_opening=true\n" },
         { "scene_schedule",
           "\n"
           "# ---- 场景切换 -------------------------------------------------------\n"

@@ -54,7 +54,6 @@ struct Settings {
     // fades out of. See macos/README.md for what it costs.
     bool lockWallpaper = false;
     UnlockAnimation unlockAnimation = UnlockAnimation::Splash;
-    bool loginOpening = true;
     SceneSchedule sceneSchedule = SceneSchedule::Periods;
     AppearanceSlot lightAppearance;
     AppearanceSlot darkAppearance;
@@ -187,7 +186,6 @@ inline void ParseMacSettings(const std::string &text, Settings &s) {
         for (char &c : lowVal) c = (char)std::tolower((unsigned char)c);
         if (k == "experimental_lock_wallpaper") s.lockWallpaper = ParseBool(lowVal, s.lockWallpaper);
         else if (k == "unlock_animation") s.unlockAnimation = ParseUnlockAnimation(lowVal, s.unlockAnimation);
-        else if (k == "login_opening") s.loginOpening = ParseBool(lowVal, s.loginOpening);
         else if (k == "scene_schedule") s.sceneSchedule = ParseSceneSchedule(lowVal, s.sceneSchedule);
         else if (k == "appearance_light_scenes") s.lightAppearance.scenes = ParseSceneList(rawVal);
         else if (k == "appearance_dark_scenes") s.darkAppearance.scenes = ParseSceneList(rawVal);
@@ -262,9 +260,9 @@ inline Settings Load(void (*log)(const wchar_t *, ...)) {
     ParseMacSettings(text.UTF8String, s);
     s.set = scenes::ParseSettings(text.UTF8String);
     s.periods = scenes::ParsePeriods(text.UTF8String);
-    if (log) log(L"config: schedule=%hs unlock_animation=%hs login_opening=%hs experimental_lock_wallpaper=%hs bgm=%hs volume %d duck %d track '%hs', %d period(s)",
+    if (log) log(L"config: schedule=%hs unlock_animation=%hs experimental_lock_wallpaper=%hs bgm=%hs volume %d duck %d track '%hs', %d period(s)",
                  SceneScheduleText(s.sceneSchedule), UnlockAnimationText(s.unlockAnimation),
-                 s.loginOpening ? "true" : "false", s.lockWallpaper ? "true" : "false",
+                 s.lockWallpaper ? "true" : "false",
                  s.set.bgm ? "true" : "false", s.set.bgmVolume, s.set.bgmDuck, s.set.bgmTrack.c_str(),
                  (int)s.periods.size());
     return s;
@@ -341,12 +339,11 @@ inline std::vector<scenes::Resolved> ActiveNow(const Settings &s, std::vector<st
         const AppearanceSlot &primary = dark ? s.darkAppearance : s.lightAppearance;
         const AppearanceSlot &other = dark ? s.lightAppearance : s.darkAppearance;
         std::vector<scenes::Resolved> mine = ResolveAppearanceSlot(primary, rejected);
-        std::vector<scenes::Resolved> fallback = ResolveAppearanceSlot(other, rejected);
         if (!mine.empty()) return mine;
         if (log && !primary.scenes.empty())
             log(L"scenes: every scene switched on for %hs appearance is one this build does not have -- "
                 L"choosing from the other appearance's instead", dark ? "dark" : "light");
-        return fallback;
+        return ResolveAppearanceSlot(other, rejected);
     }
     {
         size_t a = 0, b = 0;

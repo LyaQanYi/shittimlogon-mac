@@ -167,7 +167,6 @@ static OSStatus OnRescueKey(EventHandlerCallRef, EventRef, void *ctx);
 // ------------------------------------------------------------------ the app
 
 static std::string g_dir, g_pinned;
-static bool g_previewOpening = false;
 static std::string g_previewUnlock;
 // R57: how long the session has to stay unlocked before the next lock may show
 // another room.
@@ -236,10 +235,9 @@ static double g_ttl = 0;
     bool inLock;              // between -locked and -unlocked
     bool seenLocked;          // the session has said "locked" during this lock
     int unlockedReads;        // ... and "unlocked" this many beats running since
-    double lastLockPoll;      // 16 ms SessionLocked() poll for early unlock transition
-    int fastUnlockedReads;
     mactrans::Runner transition;
     bool transitioning;
+    bool transitionTried;     // -ensureTransition ran (it is not retried after a failure)
 }
 
 // overlay.cpp's VoiceAnchor: the room's speaker while the room is up, else the
@@ -282,7 +280,8 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
     // wmain's ApplyScenePick: what the queue says, or a draw when it cannot be obeyed.
     const std::string first = g_pinned.empty() ? macconfig::Pick(cfg, host::Log).name : g_pinned;
     if (![self loadScene:first]) exit(1);
-    transition.Init(dev, g_dir, W, H, host::Log);
+    if (!g_previewUnlock.empty() || cfg.unlockAnimation != macconfig::UnlockAnimation::Off)
+        [self ensureTransition];
 
     screenFrame = screen.frame;
     window = [[OverlayWindow alloc] initWithContentRect:screen.frame styleMask:NSWindowStyleMaskBorderless
@@ -336,15 +335,10 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
         host::Log(L"ttl reached, quitting"); [NSApp terminate:nil]; });
     // Started while somebody is using the machine: that is the Windows overlay's park
     // at sign-in, which keeps the queue in season and rotates after 15 s unlocked.
-    if (g_previewOpening) {
-        [self beginOpeningTransition];
-    } else if (!g_previewUnlock.empty()) {
+    if (!g_previewUnlock.empty()) {
         [self previewUnlockTransition];
     } else if (SessionLocked()) {
         [self locked];
-    } else if (g_pinned.empty() && g_ttl == 0 && cfg.loginOpening &&
-               mactrans::ShouldPlayLoginOpening(macconfig::Dir(), host::Log)) {
-        [self beginOpeningTransition];
     } else {
         [self beginGap];
     }
@@ -470,6 +464,18 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
     [self requeue:false];
 }
 
+// The transition runner compiles its shaders and loads its splash art once (45-97 ms on
+// an M5, measured 2026-11-30), and only for someone who has the unlock transition on: with
+// it off the overlay stays 75 MB smaller. Its full-screen targets come and go with each
+// transition (transition_mac.h EnsureTargets / Release).
+- (void)ensureTransition {
+    if (transition.ready || transitionTried) return;
+    transitionTried = true;
+    const double t0 = CACurrentMediaTime();
+    const bool ok = transition.Init(dev, g_dir, W, H, host::Log);
+    host::Log(L"trans: init %hs in %.0f ms", ok ? "done" : "FAILED", (CACurrentMediaTime() - t0) * 1000.0);
+}
+
 // Between locks: dcomp.h's WaitForLogonDesktop. The season tick at once and every
 // minute after; the one rotation once the session has been unlocked for 15 s (R57).
 // A lock ends the gap before either fires again.
@@ -487,30 +493,6 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
         host::Log(L"warm: unlocked for %.0f s -- choosing the room for the next screen now (R57)", kRotateAfter);
         [self requeue:true];
     });
-}
-
-- (void)beginOpeningTransition {
-    const bool isDay = scenes::Resolve(scene).when == scenes::TimeOfDay::Day;
-    if (!transition.BeginOpening(isDay)) {
-        if (g_previewOpening || !g_previewUnlock.empty()) [NSApp terminate:nil];
-        else [self beginGap];
-        return;
-    }
-    transitioning = true;
-    window.ignoresMouseEvents = YES;
-    window.alphaValue = 1;
-    [self presentTexture:transition.Render(dev) sync:true];
-    sky::Attach(window);
-    [window orderFrontRegardless];
-    sky::Attach(window);
-    heartMaxGap = 0;
-    watchdog::Arm(true);
-    last = CACurrentMediaTime();
-    lastKey = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGEventKeyDown);
-    lastSysKey = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, (CGEventType)14);
-    lastFlags = NSEvent.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
-    [self startTimer];
-    host::Log(L"opening: started (%hs)", isDay ? "day" : "night");
 }
 
 - (void)previewUnlockTransition {
@@ -567,8 +549,8 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
     [timer invalidate]; timer = nil;
     [self presentTexture:nil sync:true];
     [window orderOut:nil];
-    transition.Reset();
-    if (g_previewOpening || !g_previewUnlock.empty()) {
+    transition.Release();
+    if (!g_previewUnlock.empty()) {
         [NSApp terminate:nil];
         return;
     }
@@ -579,14 +561,12 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
     host::Log(L"LOCKED");
     if (transitioning) {
         transitioning = false;
-        transition.Reset();
+        transition.Release();
         [timer invalidate]; timer = nil;
     }
     inLock = true;
     seenLocked = SessionLocked();
     unlockedReads = 0;
-    lastLockPoll = 0;
-    fastUnlockedReads = 0;
     gapGen++;
     [seasonTimer invalidate]; seasonTimer = nil;
     cfg = macconfig::Load(host::Log);       // re-read per lock: a change applies on the next one
@@ -681,6 +661,10 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
     frames = 0; fpsT = last;
     [self startTimer];
     if (cfg.set.keepDisplayOn) [self holdDisplay:true];
+    if (cfg.unlockAnimation != macconfig::UnlockAnimation::Off && !transition.ready && !transitionTried) {
+        // Switched on since launch: after this frame is on screen, so it is ready by the unlock.
+        dispatch_async(dispatch_get_main_queue(), ^{ if (self->inLock) [self ensureTransition]; });
+    }
 }
 
 - (void)unlocked {
@@ -728,7 +712,7 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
     watchdog::Arm(false);
     shown = false;
     transitioning = false;
-    transition.Reset();
+    transition.Release();
     [timer invalidate]; timer = nil;
     // Leave nothing in the layer for the next lock to show: a transparent frame, on
     // screen, before the window goes.
@@ -802,7 +786,7 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
     watchdog::Arm(false);
     shown = false;
     transitioning = false;
-    transition.Reset();
+    transition.Release();
     window.alphaValue = 0;
     [window orderOut:nil];
     NSString *path = RescuePath();
@@ -948,8 +932,13 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
     // lock screen. What can be read is the modifiers and *that* a key went down. So
     // here the chord is Control+Option held and a key pressed with them -- F11 is the
     // key people are told, any key does it; typing a password never holds both.
+    // Only while the room is up on the lock screen: during a click-through transition the
+    // person is on the desktop, where Control+Option+<key> is an ordinary shortcut (window
+    // managers, VoiceOver) and the hot key itself is delivered (measured 2026-11-30: with
+    // this test missing, Control+Option+Right during a click-through transition wrote the
+    // marker).
     const NSEventModifierFlags chord = NSEventModifierFlagControl | NSEventModifierFlagOption;
-    if ((flags & chord) == chord && pressed) {
+    if (inLock && shown && (flags & chord) == chord && pressed) {
         host::Log(L"rescue: a key with Control+Option on the lock screen (input monitoring %hs)",
                   CGPreflightListenEventAccess() ? "granted" : "not granted");
         [self rescue];
@@ -965,18 +954,6 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
         if (id<MTLTexture> tex = transition.Render(dev)) [self presentTexture:tex sync:false];
         else dev->Flush(false);
         return;
-    }
-
-    if (inLock && now - lastLockPoll >= 0.016) {
-        lastLockPoll = now;
-        if (SessionLocked()) {
-            seenLocked = true;
-            fastUnlockedReads = 0;
-        } else if (seenLocked && ++fastUnlockedReads >= 2) {
-            host::Log(L"unlock: session flag cleared (fast poll)");
-            [self unlocked];
-            return;
-        }
     }
 
     if (geomFrames < 120) { geomFrames++; [self checkGeometry:"lock"]; }
@@ -1125,7 +1102,6 @@ int main(int argc, char **argv) {
         for (; i < argc; i++) {
             if (!std::strcmp(argv[i], "--scale") && i + 1 < argc) g_scale = std::atof(argv[++i]);
             else if (!std::strcmp(argv[i], "--ttl") && i + 1 < argc) g_ttl = std::atof(argv[++i]);
-            else if (!std::strcmp(argv[i], "--preview-opening")) g_previewOpening = true;
             else if (!std::strcmp(argv[i], "--preview-unlock") && i + 1 < argc) g_previewUnlock = argv[++i];
         }
         setlocale(LC_ALL, "en_US.UTF-8");
