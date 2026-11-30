@@ -42,6 +42,7 @@ struct SetupView: View {
     @State private var recheck = 0
     // 开始安装 can take twenty seconds (Overlay.enable's retries): said, not frozen.
     @State private var installing = false
+    @State private var installStatus: String? = nil
 
     init(shown: Binding<Bool>, page: Page = .license) {
         _shown = shown
@@ -74,6 +75,9 @@ struct SetupView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
             HStack {
+                if installing, let st = installStatus {
+                    Text(st).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                }
                 Spacer()
                 if installing { ProgressView().controlSize(.small).padding(.trailing, 6) }
                 if let s = secondary { Button(s.0, action: s.1).keyboardShortcut(.cancelAction).disabled(installing) }
@@ -242,10 +246,14 @@ struct SetupView: View {
             store.bool("voice_device_fallback").wrappedValue = true
         }
         installing = true
+        installStatus = nil
         // After this frame, so the button already says 正在安装….
-        DispatchQueue.main.async {
-            result = Overlay.enable()
+        Overlay.enableAsync(onStatus: { status in
+            installStatus = status
+        }) { r in
+            result = r
             installing = false
+            installStatus = nil
             page = .done
         }
     }
